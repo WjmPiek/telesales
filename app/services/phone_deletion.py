@@ -31,7 +31,7 @@ def delete_phone(number):
             pref.opt_out_source = "whatsapp"
             policy.recovery_status = "Opted Out"
             policy.next_action_date = None
-    for contact in WhatsAppContact.query.all():
+    for contact in WhatsAppContact.query.yield_per(250):
         if normalize_phone(contact.phone_number) == number:
             contact.wa_id = "deleted:" + digest[:32]
             contact.phone_number = ""
@@ -67,4 +67,6 @@ def delete_phone(number):
                 for field in columns:
                     value = getattr(row, field)
                     if isinstance(value, str):
-                        setattr(row, field, pattern.sub(lambda m: "[number deleted]" if normalize_phone(m.group()) == number else m.group(), value))
+                        redacted = pattern.sub(lambda m: "[number deleted]" if normalize_phone(m.group()) == number else m.group(), value)
+                        if redacted != value:
+                            setattr(row, field, redacted)

@@ -676,7 +676,7 @@ def create_app():
             ok, error = _send_to_recipient(job.campaign, recipient, job.channel, follow_up=True)
             job.attempt_count += 1; job.processed_at = datetime.utcnow()
             job.status = "Sent" if ok else "Failed"; job.last_error = error
-            sent += int(ok); failed += int(not ok)
+            sent += int(bool(ok)); failed += int(not ok)
         db.session.commit()
         print(f"Processed {len(jobs)} follow-ups: {sent} sent, {failed} failed, {skipped} skipped")
 

@@ -130,6 +130,97 @@ class CampaignBatchTests(unittest.TestCase):
         self.assertEqual(duplicate.whatsapp_status, 'Held')
         self.assertEqual(campaign.queue_status, 'held')
 
+    def test_slow_attempts_yield_and_leave_uncertain_messages_for_review(self):
+        campaign_id, policy_ids = self.seed()
+        self.queue(campaign_id, policy_ids[:5])
+        clock = [0]
+        attempted = []
+
+        def send(campaign, recipient, channel, **kwargs):
+            attempted.append(recipient.lapsed_policy_id)
+            clock[0] += 21
+            return (None, 'synthetic missing provider confirmation') if len(attempted) == 1 else (True, None)
+
+        with (
+            patch('app.services.whatsapp_campaign_engine.monotonic', side_effect=lambda: clock[0]),
+            patch('app.routes.communications._refresh_template_status', return_value=SimpleNamespace(ok=True)),
+            patch('app.routes.communications._send_to_recipient', side_effect=send),
+        ):
+            process_scheduled_campaigns()
+            self.assertEqual(attempted, policy_ids[:2])
+            campaign = db.session.get(CommunicationCampaign, campaign_id)
+            self.assertEqual(campaign.queue_status, 'queued')
+            process_scheduled_campaigns()
+            self.assertEqual(attempted, policy_ids[:4])
+            process_scheduled_campaigns()
+            self.assertEqual(attempted, policy_ids[:5])
+            self.assertEqual(campaign.queue_status, 'held')
+        self.assertEqual(CampaignRecipient.query.filter_by(campaign_id=campaign_id, whatsapp_status='Sending').count(), 1)
+        self.assertEqual(CampaignRecipient.query.filter_by(campaign_id=campaign_id, whatsapp_status='Sent').count(), 4)
+
+    def test_memory_pressure_defers_claims_and_preserves_the_saved_send_position(self):
+        campaign_id, policy_ids = self.seed()
+        self.queue(campaign_id, policy_ids[:3])
+        pressure = [(430 * 1024**2, 512 * 1024**2)]
+        attempted = []
+
+        def send(campaign, recipient, channel, **kwargs):
+            attempted.append(recipient.lapsed_policy_id)
+            if len(attempted) == 1:
+                pressure[0] = (440 * 1024**2, 512 * 1024**2)
+            return True, None
+
+        with (
+            patch('app.services.whatsapp_campaign_engine.memory_pressure', side_effect=lambda: pressure[0]),
+            patch('app.routes.communications._refresh_template_status', return_value=SimpleNamespace(ok=True)),
+            patch('app.routes.communications._send_to_recipient', side_effect=send),
+        ):
+            self.assertEqual(process_scheduled_campaigns()['processed'], 0)
+            campaign = db.session.get(CommunicationCampaign, campaign_id)
+            self.assertEqual(campaign.queue_status, 'queued')
+            self.assertIsNone(campaign.send_batch_cursor_id)
+            self.assertEqual(attempted, [])
+
+            pressure[0] = None
+            process_scheduled_campaigns()
+            self.assertEqual(attempted, policy_ids[:1])
+            self.assertEqual(campaign.queue_status, 'queued')
+            checkpoint = campaign.send_batch_cursor_id
+            self.assertIsNotNone(checkpoint)
+
+            process_scheduled_campaigns()
+            self.assertEqual(campaign.send_batch_cursor_id, checkpoint)
+            self.assertEqual(attempted, policy_ids[:1])
+            pressure[0] = None
+            process_scheduled_campaigns()
+            self.assertEqual(attempted, policy_ids[:3])
+            self.assertEqual(campaign.queue_status, 'completed')
+
+    def test_memory_probe_honors_container_and_parent_limits(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from app.services.worker_memory import _cgroup_memory_files, memory_pressure
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            leaf = root / 'service' / 'worker'
+            leaf.mkdir(parents=True)
+            membership = root / 'membership'
+            membership.write_text('0::/service/worker\n4:memory:/legacy\n', encoding='ascii')
+            (leaf / 'memory.current').write_text('99', encoding='ascii')
+            (leaf / 'memory.max').write_text('max', encoding='ascii')
+            (leaf.parent / 'memory.current').write_text('79', encoding='ascii')
+            (leaf.parent / 'memory.max').write_text('100', encoding='ascii')
+            files = _cgroup_memory_files(root, membership)
+            self.assertIsNone(memory_pressure(files))
+            (leaf.parent / 'memory.current').write_text('80', encoding='ascii')
+            self.assertEqual(memory_pressure(files), (80, 100))
+            legacy = root / 'memory' / 'legacy'
+            legacy.mkdir(parents=True)
+            (legacy / 'memory.usage_in_bytes').write_text('170', encoding='ascii')
+            (legacy / 'memory.limit_in_bytes').write_text('200', encoding='ascii')
+            self.assertEqual(memory_pressure(files), (170, 200))
+
     def test_five_is_exact_even_with_twenty_saved_recipients(self): self.assert_batch(5)
 
     def test_ten_is_exact_even_with_twenty_saved_recipients(self): self.assert_batch(10)

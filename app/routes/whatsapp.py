@@ -70,11 +70,17 @@ def _latest_recipient_for_contact(contact):
     if not number:
         return None
     from app.models import LapsedPolicy
-    candidates = (
-        CampaignRecipient.query.join(LapsedPolicy)
-        .order_by(CampaignRecipient.created_at.desc())
-    )
-    return next((r for r in candidates if normalize_phone(r.policy.cell_number) == number), None)
+    candidates = db.session.query(CampaignRecipient.id, LapsedPolicy.cell_number).select_from(
+        CampaignRecipient
+    ).join(LapsedPolicy, LapsedPolicy.id == CampaignRecipient.lapsed_policy_id).filter(
+        LapsedPolicy.cell_number.isnot(None)
+    ).order_by(CampaignRecipient.created_at.desc(), CampaignRecipient.id.desc())
+    matches = db.session.execute(candidates.statement, execution_options={"yield_per": 250})
+    try:
+        recipient_id = next((rid for rid, phone in matches if normalize_phone(phone) == number), None)
+    finally:
+        matches.close()
+    return db.session.get(CampaignRecipient, recipient_id) if recipient_id is not None else None
 
 
 

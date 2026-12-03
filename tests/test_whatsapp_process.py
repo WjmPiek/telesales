@@ -293,6 +293,22 @@ class WhatsAppProcessTests(unittest.TestCase):
         self.assertTrue(alternatives)
         self.assertEqual([p.id for p in products], [ten_30.id, ten_40.id])
 
+    def test_template_transport_timeout_distinguishes_uncertain_delivery(self):
+        import requests
+        from app.services.whatsapp_service import send_whatsapp_template_image
+
+        settings = {'WHATSAPP_ENABLED': 'true', 'WHATSAPP_PROVIDER': 'meta',
+                    'META_ACCESS_TOKEN': 'synthetic-provider-test', 'META_PHONE_NUMBER_ID': 'synthetic-number'}
+        for error, uncertain in ((requests.ReadTimeout, True), (requests.ConnectTimeout, False)):
+            with self.subTest(error=error), patch.dict(os.environ, settings), patch(
+                'app.services.whatsapp_service.requests.post', side_effect=error
+            ) as post:
+                result = send_whatsapp_template_image('0821234567', 'example', 'en',
+                    'https://example.test/image.png', 'callback:test', 'optout:test')
+                self.assertFalse(result.ok)
+                self.assertEqual(result.uncertain, uncertain)
+                self.assertEqual(post.call_args.kwargs['timeout'], (3, 12))
+
     def test_template_send_keeps_apply_callback_delete_order(self):
         from app.services.whatsapp_service import send_whatsapp_template_image
         response = Mock(status_code=200, content=b"json")

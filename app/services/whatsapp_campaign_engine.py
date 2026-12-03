@@ -1,12 +1,15 @@
 import json
 import os
 from datetime import datetime
+from time import monotonic
 
+from flask import current_app
 from sqlalchemy import and_, or_
 
 from app import db
 from app.models import AgentNotification, CampaignRecipient, CommunicationCampaign, WhatsAppAuditEvent
 from app.services.campaign_send_lock import campaign_send_lock
+from app.services.worker_memory import memory_pressure
 
 
 def audit(action, entity_type, entity_id=None, user_id=None, details=None):
@@ -22,6 +25,7 @@ def audit(action, entity_type, entity_id=None, user_id=None, details=None):
 
 
 SENDABLE = (None, "Not Sent", "Failed", "Held")
+SEND_TIME_BUDGET_SECONDS = 40
 
 
 def send_batch_size():
@@ -47,13 +51,34 @@ def due_campaigns(now):
 def process_scheduled_campaigns(limit=10):
     """Process one bounded batch per due campaign on each scheduler tick."""
     now = datetime.utcnow()
+    deadline = monotonic() + SEND_TIME_BUDGET_SECONDS
+
+    memory_paused = False
+
+    def can_send():
+        nonlocal memory_paused
+        if memory_paused or monotonic() >= deadline:
+            return False
+        pressure = memory_pressure()
+        if pressure is None:
+            return True
+        memory_paused = True
+        usage, limit = pressure
+        current_app.logger.warning(
+            "WhatsApp queue waiting for memory headroom (%d%% of %d MiB in use); will recheck on the next run",
+            usage * 100 // limit, limit // (1024 * 1024),
+        )
+        return False
+
     ids = due_campaigns(now).with_entities(CommunicationCampaign.id).order_by(
         CommunicationCampaign.scheduled_at, CommunicationCampaign.id).limit(limit).all()
     stats = {"processed": 0, "sent": 0, "failed": 0, "held": 0}
     for campaign_id, in ids:
+        if not can_send():
+            break
         with campaign_send_lock(campaign_id) as acquired:
             if acquired:
-                _process_campaign(campaign_id, now, stats)
+                _process_campaign(campaign_id, now, stats, can_send)
     return stats
 
 
@@ -83,7 +108,7 @@ def _sending(campaign):
     return campaign and campaign.status == "Scheduled" and campaign.queue_status == "processing" and not campaign.deleted_at
 
 
-def _process_campaign(campaign_id, now, stats):
+def _process_campaign(campaign_id, now, stats, can_send):
     campaign = due_campaigns(now).filter_by(id=campaign_id).populate_existing().with_for_update().first()
     if campaign is None:
         db.session.rollback()
@@ -108,6 +133,8 @@ def _process_campaign(campaign_id, now, stats):
                 matches = campaign_number_states(campaign.id, numbers)
                 number_states = {number: matches.get(number) for number in numbers}
                 for recipient in recipients:
+                    if not can_send():
+                        break
                     campaign = _lock_campaign(campaign_id)
                     if not _sending(campaign):
                         db.session.rollback()
@@ -123,8 +150,10 @@ def _process_campaign(campaign_id, now, stats):
                     recipient.whatsapp_status = "Sending"
                     db.session.commit()
                     ok, _ = _send_to_recipient(campaign, recipient, "whatsapp", number_states=number_states)
-                    if recipient.whatsapp_status == "Sending":
+                    if recipient.whatsapp_status == "Sending" and ok is not None:
                         recipient.whatsapp_status = "Sent" if ok else "Failed"
+                    if ok is None:
+                        number_states[contact_number(recipient.policy)] = "Sending"
                     if ok:
                         number_states[contact_number(recipient.policy)] = "Sent"
                         campaign.sent_at = datetime.utcnow()
