@@ -435,6 +435,7 @@ def progress(campaign_id):
 
 def send_progress(campaign):
     from app.services.campaign_send_lock import sender_active
+    from app.services.worker_memory import memory_pressure
     status = CampaignRecipient.whatsapp_status
     counts = dict(db.session.query(status, db.func.count(CampaignRecipient.id))
                   .filter(CampaignRecipient.campaign_id == campaign.id).group_by(status))
@@ -442,6 +443,8 @@ def send_progress(campaign):
     return dict(
         done=campaign.queue_status not in {'queued', 'retry', 'processing'} or interrupted,
         interrupted=interrupted, queue_status=campaign.queue_status,
+        waiting_for_memory=(campaign.queue_status in {'queued', 'retry'} and campaign.scheduled_at is not None
+                            and campaign.scheduled_at <= datetime.utcnow() and memory_pressure() is not None),
         sent=sum(counts.get(value, 0) for value in ('Sent', 'Delivered', 'Read')),
         failed=counts.get('Failed', 0),
         held=counts.get('Held', 0) + counts.get('Skipped', 0),

@@ -10,6 +10,7 @@ class SendResult:
     message_id: str | None = None
     error: str | None = None
     response_json: dict | None = None
+    uncertain: bool = False
 
 
 def normalize_phone(value: str) -> str:
@@ -369,15 +370,25 @@ def send_whatsapp_template_image(to_number: str, template_name: str, language_co
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
     try:
-        response = requests.post(url, json=payload, headers=headers, timeout=30)
-        data = response.json() if response.content else {}
+        response = requests.post(url, json=payload, headers=headers, timeout=(3, 12))
+        data, raw = _safe_json_response(response)
+        if response.status_code >= 500:
+            return SendResult(False, error=f"WhatsApp returned HTTP {response.status_code}. Delivery could not be confirmed.",
+                              response_json=data, uncertain=True)
         if response.status_code >= 400:
-            error = data.get("error", {})
-            return SendResult(False, error=error.get("message") or response.text or f"HTTP {response.status_code}", response_json=data)
-        message_id = ((data.get("messages") or [{}])[0]).get("id")
+            return SendResult(False, error=_meta_error_message(data, raw, response.status_code), response_json=data)
+        messages = data.get("messages") if isinstance(data, dict) else None
+        first = messages[0] if isinstance(messages, list) and messages else None
+        message_id = first.get("id") if isinstance(first, dict) else None
+        if not message_id:
+            return SendResult(False, error="WhatsApp did not return a message ID. Delivery could not be confirmed.",
+                              response_json=data, uncertain=True)
         return SendResult(True, message_id=message_id, response_json=data)
-    except requests.RequestException as exc:
-        return SendResult(False, error=f"WhatsApp provider request failed: {exc}")
+    except requests.ConnectTimeout:
+        return SendResult(False, error="WhatsApp connection timed out before the message was submitted.")
+    except requests.RequestException:
+        return SendResult(False, error="WhatsApp did not confirm the message. Check the outcome before retrying.",
+                          uncertain=True)
 
 
 @dataclass

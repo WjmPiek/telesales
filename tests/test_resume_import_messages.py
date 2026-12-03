@@ -115,6 +115,18 @@ class ResumeImportMessagesTests(unittest.TestCase):
             provider.assert_not_called()
         self.assertTrue(self.client.get(f'/sales/campaign/{campaign_id}/progress').json['interrupted'])
 
+    def test_due_campaign_status_explains_memory_wait(self):
+        _, campaign_id = self.interrupted_batch()
+        campaign = db.session.get(CommunicationCampaign, campaign_id)
+        campaign.queue_status = 'queued'
+        db.session.commit()
+        with patch('app.services.worker_memory.memory_pressure', return_value=(430, 512)):
+            path = f'/sales/campaign/{campaign_id}'
+            self.assertTrue(self.client.get(f'{path}/progress').json['waiting_for_memory'])
+            self.assertIn(b'Waiting for available memory', self.client.get(f'{path}/status').data)
+        with patch('app.services.worker_memory.memory_pressure', return_value=None):
+            self.assertFalse(self.client.get(f'{path}/progress').json['waiting_for_memory'])
+
     def test_resume_requires_csrf_and_batch_access(self):
         _,cid=self.interrupted_batch()
         self.assertEqual(self.client.post(f'/sales/campaign/{cid}/resume').status_code,400)

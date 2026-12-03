@@ -266,7 +266,9 @@ def _send_to_recipient(campaign, recipient, channel, *, follow_up=False, number_
             error = result.error
         else:
             return False, "Bulk WhatsApp requires an approved image template with callback and delete buttons."
-        recipient.whatsapp_status = "Sent" if ok else "Failed"
+        uncertain = bool(getattr(result, "uncertain", False))
+        if not (uncertain and follow_up and recipient.whatsapp_status in SENT_STATUSES):
+            recipient.whatsapp_status = "Sending" if uncertain else ("Sent" if ok else "Failed")
         # Persist every provider attempt in the shared inbox. Meta delivery/read
         # webhooks can then reconcile both the message and campaign recipient.
         number = normalize_phone(policy.cell_number)
@@ -305,15 +307,15 @@ def _send_to_recipient(campaign, recipient, channel, *, follow_up=False, number_
             direction="outbound",
             message_type="template" if campaign.whatsapp_template_name and campaign.image_url else "text",
             body=outbound_body,
-            status="sent" if ok else "failed",
+            status="sending" if uncertain else ("sent" if ok else "failed"),
             error_message=error,
             sender_user_id=getattr(current_user, "id", None) if getattr(current_user, "is_authenticated", False) else campaign.created_by_id,
             raw_payload=json.dumps(result.response_json or {}),
         ))
         conversation.last_message_preview = outbound_body[:500]
         conversation.last_message_at = datetime.utcnow()
-    _event(recipient, "sent" if ok else "failed", channel, None if ok else error)
-    return ok, None if ok else (error or "Provider returned failure")
+    _event(recipient, "send_unconfirmed" if uncertain else ("sent" if ok else "failed"), channel, None if ok else error)
+    return None if uncertain else ok, None if ok else (error or "Provider returned failure")
 
 
 @communications_bp.route("/")
